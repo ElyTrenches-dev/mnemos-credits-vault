@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deploy Mnemos Credits Vault</title>
+<style>
+  :root { color-scheme: dark; background: #101512; color: #eff8f2; font: 16px/1.55 system-ui, sans-serif; }
+  body { margin: 0; }
+  main { max-inline-size: 48rem; margin: 0 auto; padding: clamp(1rem, 6vw, 4rem); }
+  h1 { font-size: clamp(2rem, 6vw, 3rem); line-height: 1.1; margin: 0; letter-spacing: -.035em; }
+  h2 { font-size: 1.2rem; margin-block: 2rem .5rem; }
+  p, dt { color: #b1c8bb; }
+  section { border-block-start: 1px solid #425249; margin-block-start: 1.5rem; }
+  button, input, textarea { font: inherit; border-radius: .65rem; border: 1px solid #617469; padding: .65rem .85rem; color: inherit; background: #202b25; }
+  button { cursor: pointer; min-block-size: 44px; }
+  button:disabled { opacity: .6; cursor: default; }
+  button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 2px solid #91e6b5; outline-offset: 3px; }
+  #deploy { background: #91e6b5; color: #102519; font-weight: 700; }
+  label, input, textarea { display: block; margin-block: .5rem; }
+  input, textarea { box-sizing: border-box; inline-size: 100%; }
+  input, textarea, dd, output { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+  .confirm { display: flex; align-items: center; gap: .65rem; min-block-size: 44px; }
+  .confirm input { inline-size: 1.15rem; block-size: 1.15rem; }
+  dl { display: grid; gap: .75rem 1rem; grid-template-columns: minmax(7rem, 1fr) 2fr; }
+  dd { margin: 0; }
+  output { display: block; margin-block: 1rem; }
+  summary { cursor: pointer; padding-block: .65rem; }
+  a { color: #91e6b5; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Deploy Mnemos Credits Vault</h1>
+  <p>Elysium Mainnet · Chain 99901. The connected wallet becomes the vault owner and signs the deployment.</p>
+  <button id="connect" type="button">Connect wallet</button>
+  <button id="switch" type="button" hidden>Switch to Elysium</button>
+  <p id="wallet">Wallet disconnected</p>
+
+  <section aria-labelledby="treasury-title">
+    <h2 id="treasury-title">Treasury</h2>
+    <label for="treasury">Infrastructure treasury address</label>
+    <input id="treasury" spellcheck="false" autocomplete="off" placeholder="REPLACE_WITH_TREASURY_ADDRESS">
+    <label class="confirm"><input id="confirm" type="checkbox"> I confirm this treasury address</label>
+  </section>
+
+  <section aria-labelledby="constants-title">
+    <h2 id="constants-title">Deployment parameters</h2>
+    <dl id="constants"></dl>
+    <details>
+      <summary>Calldata preview</summary>
+      <label for="constructor-data">ABI-encoded constructor arguments</label>
+      <textarea id="constructor-data" rows="4" readonly></textarea>
+      <label for="data">Creation bytecode and constructor arguments</label>
+      <textarea id="data" rows="5" readonly></textarea>
+    </details>
+  </section>
+
+  <section aria-labelledby="submit-title">
+    <h2 id="submit-title">Wallet deployment</h2>
+    <button id="deploy" type="button" disabled>Deploy in wallet</button>
+    <button id="check" type="button" hidden>Check receipt</button>
+    <p id="status" role="status"></p>
+    <a id="receipt" target="_blank" rel="noopener noreferrer" hidden>View deployment transaction</a>
+    <output id="result"></output>
+  </section>
+  <noscript>Enable JavaScript to connect your wallet and verify the deployment.</noscript>
+</main>
+<script>
+"use strict";
+const config = __MNEMOS_DEPLOY_CONFIG__;
+const $ = (id) => document.getElementById(id);
+const addr = (value) => /^0x[\da-f]{40}$/i.test(value ?? "") && /[1-9a-f]/i.test(value.slice(2));
+const hash = (value) => /^0x[\da-f]{64}$/i.test(value ?? "");
+const provider = window.ethereum;
+let account = "", chain = "", busy = false, tx = "", finished = false;
+const request = (method, params = []) => provider.request({ method, params });
+const message = (text) => { $("status").textContent = text; };
+
+const args = config.args;
+for (const [key, value] of [
+  ["ELYT", args._elyt], ["Universal Router", args._universalRouter],
+  ["Pool currency 0", args._poolKey.currency0], ["Pool currency 1", args._poolKey.currency1],
+  ["Pool fee flag", args._poolKey.fee], ["Tick spacing", args._poolKey.tickSpacing], ["Hook", args._poolKey.hooks],
+  ["Expected pool ID", config.poolId], ["Burn address", config.burn],
+  ["Launch HYPE burn", args._initialHypeBurnBps / 100 + "%"], ["Minimum HYPE burn", config.floorBps / 100 + "%"],
+  ["Minimum ELYT top-up", "1000 ELYT (" + args._minElytTopUp + " base units)"],
+  ["Minimum HYPE top-up", "0.01 HYPE (" + args._minHypeTopUp + " wei)"],
+]) {
+  const term = document.createElement("dt");
+  const detail = document.createElement("dd");
+  term.textContent = key;
+  detail.textContent = value;
+  $("constants").append(term, detail);
+}
+if (addr(args._infraTreasury)) $("treasury").value = args._infraTreasury;
+
+function render() {
+  const treasury = $("treasury").value.trim();
+  const data = addr(treasury) ? config.dataStart + treasury.slice(2).toLowerCase().padStart(64, "0") + config.dataEnd : "";
+  $("data").value = data;
+  $("constructor-data").value = data ? "0x" + data.slice(config.bytecodeLength) : "";
+  $("wallet").textContent = account ? account + (chain === config.chainId ? " · Elysium Mainnet" : " · Switch to Chain 99901") : "Wallet disconnected";
+  $("connect").disabled = busy || !provider;
+  $("switch").hidden = !account || chain === config.chainId;
+  $("switch").disabled = busy;
+  $("treasury").disabled = $("confirm").disabled = busy || !!tx;
+  $("deploy").disabled = busy || !!tx || !account || chain !== config.chainId || !data || !$("confirm").checked;
+  $("check").hidden = !tx || finished;
+  $("check").disabled = busy || chain !== config.chainId;
+}
+
+async function refresh(useDefault = false) {
+  const [accounts, network] = await Promise.all([request("eth_accounts"), request("eth_chainId")]);
+  const next = addr(accounts?.[0]) ? accounts[0] : "";
+  if (next !== account || network !== chain) $("confirm").checked = false;
+  account = next;
+  chain = network;
+  if (useDefault && account && !$("treasury").value.trim()) $("treasury").value = account;
+  render();
+}
+
+async function run(action) {
+  if (busy) return;
+  busy = true;
+  render();
+  try { await action(); }
+  catch (error) { message(error?.message || "Wallet request failed"); }
+  finally { busy = false; render(); }
+}
+
+async function checkReceipt() {
+  message("Waiting for deployment receipt…");
+  for (let i = 0; i < 45; i++) {
+    if (await request("eth_chainId") !== config.chainId) throw new Error("Switch to Elysium to check the receipt.");
+    const receipt = await request("eth_getTransactionReceipt", [tx]);
+    if (receipt) {
+      if (receipt.status !== "0x1" || !addr(receipt.contractAddress)) {
+        tx = "";
+        throw new Error("Deployment reverted. Review the explorer receipt before retrying.");
+      }
+      const actual = await request("eth_call", [{ to: receipt.contractAddress, data: config.poolIdSelector }, "latest"]);
+      if (await request("eth_chainId") !== config.chainId || actual?.toLowerCase() !== config.poolId) {
+        throw new Error("Pool ID verification failed. Check the deployment on Elysium.");
+      }
+      finished = true;
+      $("result").textContent = "CREDITS_VAULT_ADDRESS=" + receipt.contractAddress;
+      message("Deployment confirmed and pool ID verified.");
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  message("Receipt pending. Check again using the existing transaction.");
+}
+
+$("treasury").addEventListener("input", () => { $("confirm").checked = false; render(); });
+$("confirm").addEventListener("change", render);
+$("connect").addEventListener("click", () => run(async () => {
+  await request("eth_requestAccounts");
+  await refresh(true);
+  message("");
+}));
+$("switch").addEventListener("click", () => run(async () => {
+  try { await request("wallet_switchEthereumChain", [{ chainId: config.chainId }]); }
+  catch (error) {
+    if (error?.code !== 4902) throw error;
+    await request("wallet_addEthereumChain", [{
+      chainId: config.chainId, chainName: "Elysium", nativeCurrency: { name: "HYPE", symbol: "HYPE", decimals: 18 },
+      rpcUrls: [config.rpc], blockExplorerUrls: [config.explorer],
+    }]);
+    await request("wallet_switchEthereumChain", [{ chainId: config.chainId }]);
+  }
+  await refresh(true);
+}));
+$("deploy").addEventListener("click", () => run(async () => {
+  const from = account;
+  const data = $("data").value;
+  await refresh();
+  if (!from || from !== account || chain !== config.chainId || !data || data !== $("data").value || !$("confirm").checked) {
+    throw new Error("Review your wallet, chain and treasury before deploying.");
+  }
+  message("Confirm the deployment in your wallet.");
+  const submitted = await request("eth_sendTransaction", [{ from, data, chainId: config.chainId, value: "0x0" }]);
+  if (!hash(submitted)) throw new Error("No transaction hash returned. Check your wallet history.");
+  tx = submitted;
+  $("receipt").href = config.explorer + "/tx/" + tx;
+  $("receipt").hidden = false;
+  await checkReceipt();
+}));
+$("check").addEventListener("click", () => run(checkReceipt));
+if (provider) {
+  const updated = () => refresh(true).catch(() => { account = chain = ""; $("confirm").checked = false; render(); });
+  provider.on?.("accountsChanged", updated);
+  provider.on?.("chainChanged", updated);
+  void updated();
+} else {
+  message("Open this file in a browser with a wallet extension such as MetaMask or Rabby.");
+}
+render();
+</script>
+</body>
+</html>
